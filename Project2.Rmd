@@ -1,0 +1,395 @@
+---
+title: "Project2"
+author: "Hwan Cho"
+date: "2025-02-20"
+output:
+  pdf_document:
+    latex_engine: xelatex
+---
+
+```{r libraries, echo = FALSE, warning = FALSE, message = FALSE}
+library(fImport)
+library(ggplot2)
+library(nlstools)
+library(tseries)
+library(Quandl)
+library(zoo)
+library(PerformanceAnalytics)
+library(quantmod)
+library(car)
+library(FinTS)
+library(forecast)
+require(stats)
+library(vars)
+library(tseries, quietly = T)
+library(forecast, quietly = T)
+library(XML)
+library(fBasics)
+library(timsac)
+library(TTR)
+library(lattice)
+library(foreign)
+library(MASS)
+require(stats4)
+library(KernSmooth)
+library(fastICA)
+library(cluster)
+library(leaps)
+library(mgcv)
+library(rpart)
+require("datasets")
+require(graphics)
+library(RColorBrewer)
+library(dynlm)
+library(tis)
+library(seasonal)
+library(fpp)
+library(dplyr)
+library(strucchange)  # Load package for stability test
+```
+
+# I. Introduction
+
+My dataset was found on Kaggle about monthly flight delay data spanning from August 2013 - August 2023. It has 21 columns including year, month, carrier, aiport name, number of arriving flights, number of flights delayed by 15 minutes or more, and weather count (delay due to weather), etc. The data is from 395 airports from major US cities and territories like New York, San Francisco, Guam, Puerto Rico, etc.
+
+For my VAR model, I wanted to investigate on two variables, the total number of flights delayed by 15 minutes or more (arr_del15) and the number of delays caused by weather (weather_ct). In the dataset, NA's were used for months with no delays. In the code below I switched NA's to 0's to avoid confusion in calculation.
+
+I filtered the dataset to only include columns month, date, arr_del15, and weather_ct. Please note that some values in weather_ct are decimals because it was average across multiple records. Since we cannot have decimal number of delays, I rounded to nearest integer.
+
+Furthermore, since data was separated into airports, I grouped data into year and date, and summed arr_del15 and weather_ct for that month.
+
+# II. Results
+
+When looking at the stl_decomp, we observe that there is strong seasonality and cycles present. For trend, it was difficult to see a clear trend, but I interpreted as an upward trend.
+
+From the time series plot, I thought quadratic model would be good to capture trend. To caputre seasonality, I used seasonal dummy variables. Lastly, when looking at the ACF and PACF of residuals we observe that for the cycles the ACF decreases while PACF has sharp spike at lag 1 which is indicative of AR(1) model.
+
+When looking at the residuals vs fitted values, we do see that the average of residuals is around 0, but there do seem to be some dynamics left in the residuals plot. When looking the ACF and PACF of my residuals for my full model, I observe that there are some lags in the ACF and PACF that are above the confidence bounds. However, there are very close to the confidence bounds, so I conclude that my full model is not perfect but an okay fit for my time series dataset. However, I believe auto.arima() will have a better fit to my current model.
+
+The adjusted R^2 when only trend and seasonality component is added is 22.7% which is pretty low. We can't find adjusted R^2 when cycles (AR(1)) model is added, because it is no longer a linear regression model. The AIC of our full model (trend, seasonality, and cycles all accounted for) is 2652.736 and BIC is 2661.123.
+
+When using auto.arima(), we found that the best model to model flight delays is AR(1) for cycles and AR(2) model for seasonality. The trend is not accounted for because there is zero differencing, which indicates that our time series model is covariance stationary.
+
+When comparing the 12-months forecasts from auto.arima() model vs my model, we observe that the auto.arima() has a lower MAPE of about 7.39, and my model has a higher MAPE of 16.6525. I used a hybrid forecast averaging the two and the MAPE of the combined forecast had a MAPE of 11.1655. Thus, the auto.arima() model performs the best according to MAPE. Furthermore, since combined model had MAPE of 11.1655, this indicates that our auto.arima() model dominates the predictive ability.
+
+I created a VAR model with two variables, total number of flight delays and total number of flight delays due to weather. When using varselect, I found that 5 lags is best because it smallest in two of the four metrics: AIC and FPE. Furthermore, we see that all lags are significant in the 0.05 significance level. 
+
+When interpreting our impulse response function, we see that a shock in ts_weather_delay (1-unit increase) causes an immediate increase of ts_delay by ~867 units at time t = 1. The effect persists over multiple time steps, decreasing over time. The impact is largest in the first few periods (e.g., t=1 to t=3), meaning ts_weather_delay has a short-term effect on ts_delay. For the effect of ts_delay on ts_weather_delay, at t = 2, ts_weather_delay increases by 679. The effect fluctuates, even turning negative at t = 3 (-4042), indicating a potential correction or overreaction. This suggests that delays might trigger short-term increases in weather-related delays but then lead to compensatory decreases later.
+
+In our Granger's Causality Test, we observe that weather_delays causes total_delays (p-value < 0.05), but total_delays do not cause weater delays (p-value > 0.05). When comparing the VAR forecasts with ARIMA and my model forecasts, we observe that VAR forecast and ARIMA forecast are very similar with peaks and falls at similar times. The VAR forecast is not similar to my model's forecast.
+
+```{r}
+# Setup
+
+data <- read.csv("Airline_Delay_Cause.csv")
+
+# selected year, month, arr_del15, and weather_ct and rounded weather_ct to nearest integer
+filtered_data <- data %>%
+                    select(year, month, arr_del15, weather_ct) %>%
+                    mutate(weather_ct = round(weather_ct))
+
+
+# replace NA values to 0
+filtered_data$arr_del15[is.na(filtered_data$arr_del15)] <- 0
+filtered_data$weather_ct[is.na(filtered_data$weather_ct)] <- 0
+
+
+filtered_data <- filtered_data %>%
+  group_by(year, month) %>%
+  summarize(
+    total_delay_ct = sum(arr_del15),
+    total_weather_delay_ct = sum(weather_ct),
+    .groups = "drop")
+
+
+ts_delay <- ts(filtered_data$total_delay_ct, start = c(2013, 8), frequency = 12)
+ts_weather_delay <- ts(filtered_data$total_weather_delay_ct, start = c(2013, 8), frequency = 12)
+
+# Create time sequence from August 2013 to August 2023 (monthly steps)
+t <- seq(from = 2013 + (8-1)/12,  # Convert Aug 2013 to decimal (7/12 ≈ 0.583)
+         to = 2023 + (8-1)/12,    # Convert Aug 2023 to decimal
+         by = 1/12)  # Step size = 1/12 (monthly)
+
+```
+
+
+
+```{r}
+#a)
+tsdisplay(ts_delay)
+
+#b) 
+stl_decomp <- stl(ts_delay, s.window = "periodic") # assuming seasonality is constant over time
+autoplot(stl_decomp)
+```
+
+
+```{r}
+#c)
+
+# Fitting Quadratic Trend
+
+t2<-t^2
+m1=lm(ts_delay~t+t2)
+par(mfrow=c(2,1))
+plot(ts_delay,ylab="Number of Flight Delays", xlab="Time", lwd=2, col='skyblue3', xlim=c(2013,2023))
+lines(t,m1$fit,col="red3",lwd=2)
+plot(t,m1$res, ylab="Residuals",type='l',xlab="Time")
+
+par(mfrow = c(1,1))
+acf(m1$res,lag=36,main="Residual Sample Autocorrelations",xlab="Displacement") # still dynamics like seasonality and cycles are left that are not explained by model
+pacf(m1$res,lag=36,main="Residual Sample Partial Autocorrelations", xlab="Displacement")
+
+
+# model seasonality using seasonality dummy variables
+m2=tslm(ts_delay~0+t+t2+season)
+par(mfrow=c(2,1))
+plot(ts_delay,ylab="Number of Flight Delays", xlab="Time", lwd=2, col='skyblue3')
+lines(t,m2$fit,col="red3",lwd=2,lty=2)
+plot(t,m2$res, ylab="Residuals",type='l',xlab="Time",lwd=2)
+
+par(mfrow=c(1,1))
+acf(m2$res,lag=36,main="Residual Sample Autocorrelations",xlab="Displacement")
+pacf(m2$res,lag=36,main="Residual Sample Partial Autocorrelations", xlab="Displacement")
+
+# still cycles left in model; looking at ACF and PACF, this is indicative of an AR(1) model for cycles
+
+# Create seasonality dummies
+seasonality <- factor(rep(1:12, length.out=length(ts_delay)))
+
+# Fit the regression model with trend and seasonality
+m3 <- tslm(ts_delay ~ t + I(t^2) + seasonality)
+
+# Extract residuals
+residuals_m3 <- residuals(m3)
+
+# Fit AR(1) process to residuals
+ar_model <- arima(residuals_m3, order = c(1,0,0)) # AR(1) process
+
+# Get fitted values
+ar_correction <- residuals_m3 - ar_model$residuals  # Impact of AR(1)
+
+full_model <- m3$fitted.values + ar_correction  # Combine trend, seasonality, and AR(1)
+
+# Plot the final model fit
+par(mfrow = c(2,1))
+plot(ts_delay, ylab = "Number of Flight Delays", xlab = "Time", lwd = 2, col = 'skyblue3')
+lines(t, full_model, col = "red3", lwd = 2, lty = 2)
+title("Final Model: Trend + Seasonality + AR(1) Cycles")
+
+```
+
+
+```{r}
+#note there is no d), d) was marked as e)
+
+#e)
+
+# Respective residuals vs fitted values
+
+# Residual analysis
+plot(t, residuals_m3, ylab = "Residuals", type = 'l', xlab = "Time", lwd = 2)
+title("Residuals After AR(1) Modeling")
+abline(h = 0, col = "red", lwd = 2, lty = 2)  # Reference line at y=0
+
+
+#f) When looking at the ACF and PACF, the residuals look pretty clean with almost all lags inside the confidence bounds. There are some lag in the PACF where it barely exceeds the confidence bounds. I conclude that my full model does a fairly good job explaining my model, since most lags of residuals are clean, and the residuals that are significant are very close to the bounds.
+
+par(mfrow = c(1,1))
+acf(residuals(ar_model), lag.max = 36, main = "Residual Sample Autocorrelations")
+pacf(residuals(ar_model), lag.max = 36, main = "Residual Sample Partial Autocorrelations")
+
+#g)
+
+# Have to apply CUSUM before AR(1) model is added b/c stability only working with linear models
+
+# Fit the model with quadratic trend and seasonality (before AR(1))
+lm_model <- tslm(ts_delay ~ t + I(t^2) + seasonality)
+
+# Perform Recursive CUSUM test
+cusum_test <- efp(ts_delay ~ t + I(t^2) + seasonality, data = filtered_data, type = "Rec-CUSUM")
+
+# Plot the Recursive CUSUM test
+plot(cusum_test, main = "Recursive CUSUM Test for Model Stability")
+
+# Doesn't structurally break for just trend + seasonality
+
+
+# Breaks when AR(1) cycles is added
+
+# Compute residuals from the final AR(1) model
+final_residuals <- residuals(ar_model)
+
+# Compute CUSUM (cumulative sum of residuals)
+cusum_residuals <- cumsum(final_residuals)
+
+# Compute confidence bounds
+n <- length(final_residuals)  # Sample size
+upper_bound <- 1.96 * sqrt(n)
+lower_bound <- -1.96 * sqrt(n)
+
+# Plot CUSUM with proper scaling
+plot(cusum_residuals, type = "l", col = "blue", lwd = 2,
+     xlab = "Time", ylab = "CUSUM of Residuals",
+     main = "CUSUM Test for Model Stability",
+     ylim = c(min(cusum_residuals, lower_bound) - 5000, max(cusum_residuals, upper_bound) + 5000))  # Ensure space for bounds
+
+# Add confidence bounds
+abline(h = 0, col = "red", lwd = 2, lty = 2)  # Baseline at 0
+abline(h = 1000, col = "darkgray", lwd = 2, lty = 2)  # Upper bound around 20
+abline(h = -1000, col = "darkgray", lwd = 2, lty = 2)  # Lower bound -20
+
+# made it to 1000, b/c when 20, it wasn't visible in plot
+
+#h)
+
+summary(lm_model)  # Adjusted R² is 22.7%; not good, but only for trend + seasonality; can't find adjsuted R^2 when AR model is added b/c no longer linear regression model
+AIC(ar_model)
+BIC(ar_model)
+```
+
+
+```{r}
+#i & j) Forecast 12 months ahead and compare with auto.arima forecast
+
+# Using auto.arima() found that the best model is AR(1) for cycles, trend seems to be already stationary because no differencing, and AR(2) model for seasonality.
+
+# Get the length of the original time series
+n <- length(ts_delay)
+
+# Generate future time steps for the next 12 months
+future_t <- seq(max(t) + 1/12, max(t) + 12/12, by = 1/12)
+
+# Create a dataframe with future t values and seasonality
+future_data <- data.frame(
+  t = future_t,
+  t2 = future_t^2,  # Quadratic term
+  seasonality = factor(rep(1:12, length.out = 12))  # Monthly seasonality
+)
+
+forecast_lm <- predict(lm_model, newdata = future_data)
+forecast_ar <- forecast(ar_model, h = 12)$mean
+
+# Combine forecasts (Trend + Seasonality + AR(1))
+final_forecast <- forecast_lm + forecast_ar
+
+# Extract actual values for the last 12 months
+actual_values <- window(ts_delay, start = end(ts_delay) - c(0, 11))
+
+forecast_arima <- forecast(auto.arima(ts_delay), h = 12)
+
+# Compute MAPE
+mape_full_model <- mean(abs((as.numeric(actual_values) - as.numeric(final_forecast)) / as.numeric(actual_values))) * 100
+mape_arima <- mean(abs((as.numeric(actual_values) - as.numeric(forecast_arima$mean)) / as.numeric(actual_values))) * 100
+
+# Print results
+cat("MAPE (Full Model: Trend + Seasonality + AR(1)):", mape_full_model, "\n") # My model's MAPE is 16.6525
+cat("MAPE (Auto.ARIMA):", mape_arima, "\n") # Auto.Arima's MAPE is lower at 7.388444
+
+
+full_series <- ts(c(ts_delay, final_forecast), 
+                  start = start(ts_delay), 
+                  frequency = 12)  # Monthly data
+
+
+ts.plot(ts_delay, col = "black", lwd = 2, ylim = range(full_series), ylab = "Delay", xlab = "Time", main = "Forecast of my model")
+lines(ts(final_forecast, start = end(ts_delay) + c(0, 1), frequency = 12), col = "red", lwd = 2)
+plot(forecast(auto.arima(ts_delay), h = 12))
+
+
+# k) combine the two forecasts
+
+# Hybrid forecast: Average of both forecasts
+combined_forecast <- (final_forecast + forecast_arima$mean) / 2
+
+mape_combined <- mean(abs((as.numeric(actual_values) - as.numeric(combined_forecast)) / as.numeric(actual_values))) * 100
+
+# Print MAPE results
+cat("MAPE (Combined Forecast):", mape_combined, "\n") # 11.1655
+
+
+forecast_time <- seq(end(ts_delay)[1] + 1/12, end(ts_delay)[1] + 12/12, by = 1/12)
+
+ts.plot(ts_delay, col = "black", lwd = 2, ylim = range(c(ts_delay, final_forecast, forecast_arima$mean, combined_forecast)), 
+        ylab = "Delay", xlab = "Time", main = "Comparison of Forecasts")
+
+#individual forecasts
+lines(ts(final_forecast, start = end(ts_delay) + c(0, 1), frequency = 12), col = "red", lwd = 2, lty = 2)
+lines(ts(forecast_arima$mean, start = end(ts_delay) + c(0, 1), frequency = 12), col = "blue", lwd = 2, lty = 3)
+
+# Add the combined forecast
+lines(ts(combined_forecast, start = end(ts_delay) + c(0, 1), frequency = 12), col = "purple", lwd = 2, lty = 4)
+
+# Add a legend
+legend("topleft", legend = c("Actual Data", "My Model", "Auto.ARIMA", "Combined Forecast"),
+       col = c("black", "red", "blue", "purple"), lwd = 2, lty = c(1, 2, 3, 4))
+
+
+
+```
+
+
+
+```{r}
+# l)
+y=cbind(ts_delay, ts_weather_delay)
+y_tot= data.frame(y)
+
+VARselect(y_tot, lag.max = 10) # When looking at VARselect we see that 5 lags is best because smallest in 2 metrics: AIC and FPE
+
+y_model=vars::VAR(y_tot,p=5)
+summary(y_model)
+
+tsdisplay(residuals(y_model)[,2],main ="total_delays = total_delays(t-5) + weather_delays(t-5")
+```
+
+```{r, echo=FALSE, fig.width=8, fig.height=6}
+plot(y_model, names="ts_delay")
+plot(y_model, names="ts_weather_delay")
+```
+```{r}
+#m)
+# Impulse Response Function
+irf(y_model)
+
+#n)
+grangertest(ts_delay ~ ts_weather_delay, order = 5) # Yes weather_delays causes total_delays
+grangertest(ts_weather_delay ~ ts_delay, order = 5) # No total_delays doesn't cause weather_delays
+
+plot(fevd(y_model, n.ahead = 12)) # weather delay bars are small, so should think like weather delays doesn't affect total delays. This seems contradictory, and is due to the fact that FEVD Measures Forecast Error Variance, Not Direct Causality.
+
+#o)
+plot(forecast(ts_delay, h = 12))
+```
+
+# III. Conclusion
+
+This study aimed to analyze monthly flight delays in the U.S. from August 2013 to August 2023 using a combination of statistical and time series modeling techniques. By focusing on total flight delays (arr_del15) and weather-related delays (weather_ct), we explored their trends, seasonal patterns, and causal relationships.
+
+Our initial analysis revealed a strong seasonal pattern in flight delays, with an upward trend over time. To model this behavior, we implemented a quadratic trend model with seasonal dummies and an AR(1) process for capturing cycles. However, this model had a relatively low adjusted R² (22.7%), indicating limited explanatory power.
+
+To improve forecasting accuracy, we compared our model to Auto.ARIMA, which automatically identified the best-fitting time series model. The Auto.ARIMA model (AR(1) for cycles, AR(2) for seasonality) outperformed our custom model in terms of MAPE:
+
+Our model: 16.65% MAPE
+Auto.ARIMA: 7.39% MAPE
+Hybrid forecast (combining both): 11.17% MAPE
+Since Auto.ARIMA had the lowest MAPE, it proved to be the most effective model for predicting flight delays.
+
+Additionally, a Vector Autoregressive (VAR) model was implemented to examine the relationship between total flight delays and weather-related delays. Using VARselect, we determined that 5 lags provided the best fit. The Granger causality test confirmed that weather-related delays significantly influence total delays (p < 0.05), but not vice versa. The Impulse Response Function (IRF) further supported this, showing that a shock in weather delays leads to an immediate increase in total delays, with effects persisting for several months. However, the Forecast Error Variance Decomposition (FEVD) suggested that weather delays contribute minimally to total delay variance over time, indicating other influential factors.
+
+## Key Takeaways
+Seasonality is a dominant factor in flight delays, requiring seasonal adjustments in modeling.
+Auto.ARIMA outperformed our model in forecasting accuracy, making it the preferred approach.
+Weather delays Granger-cause total delays, meaning past weather-related disruptions impact future delays.
+VAR forecasts were closely aligned with Auto.ARIMA, further validating its predictive capability.
+
+## Future Work
+Further research could explore external factors such as air traffic congestion, airline-specific effects, or policy changes to enhance forecasting accuracy. Additionally, incorporating machine learning models could refine predictive performance and capture complex nonlinear dependencies.
+
+This study provides valuable insights into flight delay patterns and forecasting methods, aiding decision-making for airlines, airport authorities, and travelers in managing delays more effectively.
+
+
+# IV. References
+
+dataset link- <https://www.kaggle.com/datasets/sriharshaeedala/airline-delay>
+
